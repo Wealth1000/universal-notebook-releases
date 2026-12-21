@@ -3,10 +3,16 @@
 # The private app repo's release.yml force-pushes a `release-staging` branch
 # and a `vX.Y.Z` tag (same commit) containing dist/ artifacts, latest.json and
 # RELEASE_NOTES.md. This workflow turns that tag into a GitHub Release with the
-# assets attached, then deletes the staging branch and the tag so the ~100 MB
-# of binaries do not live in git history forever. Asset downloads are served by
-# the Release storage, not by the git tag, which is why the tag can be removed
-# after the release exists (verified before deletion).
+# assets attached, verifies the manifest URL is downloadable, and then deletes
+# the `release-staging` branch.
+#
+# The git tag is intentionally KEPT. Verified empirically on 2026-12-21:
+# deleting a release's tag detaches the Release (its asset URLs become
+# `releases/download/untagged-<hash>/...`, the release page 404s) and the
+# canonical `releases/download/<tag>/<asset>` URLs stop working, even after
+# recreating the tag. The cost is one ~110 MB commit tree per release in git
+# history; that is the accepted trade-off. The publisher clones with
+# `--no-tags` so it never downloads old release payloads.
 name: Create release
 
 on:
@@ -45,6 +51,22 @@ jobs:
             gh release create "$GITHUB_REF_NAME" "${args[@]}" dist/* latest.json
           fi
 
+      - name: Verify the manifest is downloadable
+        if: success()
+        run: |
+          set -euo pipefail
+          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/latest.json"
+          for attempt in $(seq 1 6); do
+            if curl -fsIL --max-time 30 "$url" >/dev/null; then
+              echo "Verified ${url}"
+              exit 0
+            fi
+            echo "Attempt ${attempt}: ${url} not resolvable yet; retrying..."
+            sleep 5
+          done
+          echo "::error::${url} is not downloadable"
+          exit 1
+
       - name: Delete staging branch
         if: success()
         env:
@@ -57,21 +79,3 @@ jobs:
           else
             echo "release-staging does not exist; nothing to delete."
           fi
-
-      - name: Delete tag once assets are verified downloadable
-        if: success()
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/latest.json"
-          for attempt in $(seq 1 6); do
-            if curl -fsIL --max-time 30 "$url" >/dev/null; then
-              echo "Verified ${url}; the Release is independent of the git tag."
-              gh api --method DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${GITHUB_REF_NAME}"
-              exit 0
-            fi
-            echo "Attempt ${attempt}: ${url} not resolvable yet; retrying..."
-            sleep 5
-          done
-          echo "::warning::Could not verify ${url}; keeping tag ${GITHUB_REF_NAME}."
