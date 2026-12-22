@@ -3,8 +3,8 @@
 # The private app repo's release.yml force-pushes a `release-staging` branch
 # and a `vX.Y.Z` tag (same commit) containing dist/ artifacts, latest.json and
 # RELEASE_NOTES.md. This workflow turns that tag into a GitHub Release with the
-# assets attached, verifies the manifest URL is downloadable, and then deletes
-# the `release-staging` branch.
+# assets attached, verifies the manifest URLs are downloadable, and then
+# deletes the `release-staging` branch.
 #
 # The git tag is intentionally KEPT. Verified empirically on 2026-12-21:
 # deleting a release's tag detaches the Release (its asset URLs become
@@ -22,8 +22,10 @@ on:
 permissions:
   contents: write
 
+# Releases are sequential by nature: `releases/latest` must end up pointing at
+# the newest stable tag, so per-tag groups are not enough.
 concurrency:
-  group: create-release-${{ github.ref }}
+  group: create-release
   cancel-in-progress: false
 
 jobs:
@@ -32,40 +34,82 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Create GitHub release
+      - name: Create or refresh GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          args=(--title "Universal Notebook $GITHUB_REF_NAME" --notes-file RELEASE_NOTES.md)
-          # Suffixed tags (v1.3.0-beta.1) are pre-releases so that
-          # releases/latest keeps serving the stable manifest.
-          case "$GITHUB_REF_NAME" in
-            *-*) args+=(--prerelease) ;;
-            *)   args+=(--latest) ;;
+          tag="$GITHUB_REF_NAME"
+          is_prerelease=false
+          case "$tag" in
+            *-*) is_prerelease=true ;;
           esac
-          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
-            echo "Release $GITHUB_REF_NAME already exists; refreshing its assets."
-            gh release upload "$GITHUB_REF_NAME" dist/* latest.json --clobber
-          else
-            gh release create "$GITHUB_REF_NAME" "${args[@]}" dist/* latest.json
+
+          # Only a stable tag newer than the current latest may claim the
+          # `releases/latest` pointer. A late-arriving older release must not
+          # steal it from a newer one.
+          latest_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" \
+            --jq .tag_name 2>/dev/null || true)
+          is_newer=false
+          if [ "$is_prerelease" = false ]; then
+            if [ -z "$latest_tag" ] || \
+               [ "$(printf '%s\n%s\n' "$latest_tag" "$tag" | sort -V | tail -1)" = "$tag" ]; then
+              is_newer=true
+            fi
           fi
+          echo "latest before: ${latest_tag:-<none>}; $tag is_newer=$is_newer"
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release $tag already exists; refreshing assets."
+            gh release upload "$tag" dist/* latest.json --clobber
+          else
+            gh release create "$tag" \
+              --title "Universal Notebook $tag" \
+              --notes-file RELEASE_NOTES.md \
+              dist/* latest.json
+          fi
+
+          edit_args=(--title "Universal Notebook $tag" --notes-file RELEASE_NOTES.md)
+          if [ "$is_prerelease" = true ]; then
+            edit_args+=(--prerelease)
+          elif [ "$is_newer" = true ]; then
+            edit_args+=(--latest)
+          else
+            edit_args+=(--latest=false --prerelease=false)
+          fi
+          gh release edit "$tag" "${edit_args[@]}"
 
       - name: Verify the manifest is downloadable
         if: success()
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          url="https://github.com/${GITHUB_REPOSITORY}/releases/download/${GITHUB_REF_NAME}/latest.json"
-          for attempt in $(seq 1 6); do
-            if curl -fsIL --max-time 30 "$url" >/dev/null; then
-              echo "Verified ${url}"
-              exit 0
-            fi
-            echo "Attempt ${attempt}: ${url} not resolvable yet; retrying..."
-            sleep 5
-          done
-          echo "::error::${url} is not downloadable"
-          exit 1
+          tag="$GITHUB_REF_NAME"
+
+          verify_url() {
+            local url="$1"
+            for attempt in $(seq 1 6); do
+              if curl -fsIL --max-time 30 "$url" >/dev/null; then
+                echo "Verified $url"
+                return 0
+              fi
+              echo "Attempt ${attempt}: $url not resolvable yet; retrying..."
+              sleep 5
+            done
+            echo "::error::$url is not downloadable"
+            return 1
+          }
+
+          verify_url "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/latest.json"
+
+          latest_tag=$(gh api "repos/${GITHUB_REPOSITORY}/releases/latest" --jq .tag_name)
+          if [ "$latest_tag" = "$tag" ]; then
+            # The URL the app actually reads.
+            verify_url "https://github.com/${GITHUB_REPOSITORY}/releases/latest/download/latest.json"
+          else
+            echo "releases/latest is $latest_tag (not $tag); pointer check skipped."
+          fi
 
       - name: Delete staging branch
         if: success()
